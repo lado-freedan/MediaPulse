@@ -15,3 +15,6 @@ staticfiles/
 .vscode
 .idea/
 .DS_Store
+
+.docker/
+postgres_data/
