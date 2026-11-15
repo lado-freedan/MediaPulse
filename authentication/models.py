@@ -1,12 +1,18 @@
 import os
+import uuid
 from django.db import models
-from django.contrib.auth.models import AbstractUser
+from django.contrib.auth.models import AbstractUser, UserManager
+
+
+class ActiveUserManager(UserManager):
+    def get_queryset(self):
+        return super().get_queryset().filter(is_deleted=False)
 
 
 def user_avatar_path(instance, filename):
     ext = filename.split(".")[-1]
-    filename = f"avatar.{ext}"
-    return os.path.join("avatars", f"user_{instance.id}", filename)
+    filename = f"{uuid.uuid4().hex}.{ext}"
+    return os.path.join("avatars", filename)
 
 
 class User(AbstractUser):
