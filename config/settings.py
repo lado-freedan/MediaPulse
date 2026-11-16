@@ -52,6 +52,7 @@ INSTALLED_APPS = [
     'corsheaders',
 
     'authentication',
+    'media_processor',
 ]
 
 AUTH_USER_MODEL = "authentication.User"
