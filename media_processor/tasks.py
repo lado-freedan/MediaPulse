@@ -1,10 +1,10 @@
-import time
 from celery import shared_task
 from django.db import transaction
 from .models import Song, ChordTimeLine
+from .services import analyze_audio_source
 
 
-@shared_task(bind=True, max_retries=3)
+@shared_task(bind=True, max_retries=2)
 def process_song_audio(self, song_id):
     try:
         song = Song.objects.get(id=song_id)
@@ -16,14 +16,8 @@ def process_song_audio(self, song_id):
         song.error_message = None
         song.save(update_fields=["status", "error_message", "updated_at"])
 
-        time.sleep(5)
-
-        sample_chords = [
-            {"start_time": 0.0, "end_time": 4.0, "chord_name": "Am", "confidence": 0.94},
-            {"start_time": 4.0, "end_time": 8.0, "chord_name": "F", "confidence": 0.91},
-            {"start_time": 8.0, "end_time": 12.0, "chord_name": "C", "confidence": 0.96},
-            {"start_time": 12.0, "end_time": 16.0, "chord_name": "G", "confidence": 0.93},
-        ]
+        file_path = song.audio_file.path if song.audio_file else None
+        result = analyze_audio_source(file_path=file_path, source_url=song.source_url)
 
         with transaction.atomic():
             song.chords.all().delete()
@@ -36,20 +30,22 @@ def process_song_audio(self, song_id):
                     chord_name=item["chord_name"],
                     confidence=item["confidence"],
                 )
-                for item in sample_chords
+                for item in result["chords"]
             ]
             ChordTimeLine.objects.bulk_create(chord_objects)
 
-            song.duration = 16.0
-            song.bpm = 120.0
-            song.musical_key = "Am"
+            song.duration = result["duration"]
+            song.bpm = result["bpm"]
+            song.musical_key = result["musical_key"]
             song.status = Song.ProcessingStatus.COMPLETED
             song.save()
 
-        return f"Successfully processed song: {song.title}"
+        return f"Successfully analyzed song: {song.title}"
 
     except Exception as exc:
         song.status = Song.ProcessingStatus.FAILED
         song.error_message = str(exc)
         song.save(update_fields=["status", "error_message", "updated_at"])
-        raise self.retry(exc=exc, countdown=10)
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc, countdown=10)
+        return f"Failed processing song {song_id}: {exc}"
