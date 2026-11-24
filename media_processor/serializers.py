@@ -1,12 +1,63 @@
+import librosa
 from rest_framework import serializers
+from .models import Song, ChordTimeLine, MelodyNote
+from .services import transpose_chord_or_key, map_midi_to_guitar_tab
 
-from .models import Song, ChordTimeLine
 
 
 class ChordTimelineSerializer(serializers.ModelSerializer):
+    chord_name = serializers.SerializerMethodField()
+
     class Meta:
         model = ChordTimeLine
         fields = ("id", "start_time", "end_time", "chord_name", "confidence")
+
+    def get_chord_name(self, obj):
+        transpose = self.context.get("transpose", 0)
+        return transpose_chord_or_key(obj.chord_name, transpose)
+
+class MelodyNoteSerializer(serializers.ModelSerializer):
+    midi_note = serializers.SerializerMethodField()
+    note_name = serializers.SerializerMethodField()
+    string_number = serializers.SerializerMethodField()
+    fret_number = serializers.SerializerMethodField()
+
+    class Meta:
+        model = MelodyNote
+        fields = [
+            "id",
+            "start_time",
+            "end_time",
+            "midi_note",
+            "note_name",
+            "string_number",
+            "fret_number",
+            "confidence",
+        ]
+
+    def get_midi_note(self, obj):
+        transpose = self.context.get("transpose", 0)
+        return obj.midi_note + transpose
+
+    def get_note_name(self, obj):
+        transpose = self.context.get("transpose", 0)
+        if transpose == 0:
+            return obj.note_name
+        return librosa.midi_to_note(obj.midi_note + transpose, unicode=False)
+
+    def get_string_number(self, obj):
+        transpose = self.context.get("transpose", 0)
+        if transpose == 0:
+            return obj.string_number
+        string_num, _ = map_midi_to_guitar_tab(obj.midi_note + transpose)
+        return string_num
+
+    def get_fret_number(self, obj):
+        transpose = self.context.get("transpose", 0)
+        if transpose == 0:
+            return obj.fret_number
+        _, fret_num = map_midi_to_guitar_tab(obj.midi_note + transpose)
+        return fret_num
 
 class SongListSerializer(serializers.ModelSerializer):
     class Meta:
@@ -24,6 +75,8 @@ class SongListSerializer(serializers.ModelSerializer):
 
 class SongDetailSerializer(serializers.ModelSerializer):
     chords = ChordTimelineSerializer(many=True, read_only=True)
+    melody_notes = MelodyNoteSerializer(many=True, read_only=True)
+    musical_key = serializers.SerializerMethodField()
 
     class Meta:
         model = Song
@@ -40,6 +93,7 @@ class SongDetailSerializer(serializers.ModelSerializer):
             "status",
             "error_message",
             "chords",
+            "melody_notes",
             "created_at",
             "updated_at",
         )
@@ -66,3 +120,7 @@ class SongDetailSerializer(serializers.ModelSerializer):
                     "Either 'audio_file' or 'source_url' must be provided."
                 )
         return attrs
+
+    def get_musical_key(self, obj):
+        transpose = self.context.get("transpose", 0)
+        return transpose_chord_or_key(obj.musical_key, transpose)

@@ -33,3 +33,12 @@ class SongViewSet(viewsets.ModelViewSet):
             {"message": "Song queued for reprocessing.", "status": song.status},
             status=status.HTTP_202_ACCEPTED,
         )
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        try:
+            transpose = int(self.request.query_params.get("transpose", 0))
+            context["transpose"] = max(-12, min(12, transpose))
+        except (ValueError, TypeError):
+            context["transpose"] = 0
+        return context

@@ -67,3 +67,26 @@ class ChordTimeLine(models.Model):
 
     def __str__(self):
         return f"{self.song.title} | {self.start_time}s - {self.end_time}s : {self.chord_name}"
+
+class MelodyNote(models.Model):
+    song = models.ForeignKey(
+        Song,
+        on_delete=models.CASCADE,
+        related_name="melody_notes",
+    )
+    start_time = models.FloatField()
+    end_time = models.FloatField()
+    midi_note = models.PositiveSmallIntegerField()
+    note_name = models.CharField(max_length=10)
+    string_number = models.PositiveSmallIntegerField(null=True, blank=True)
+    fret_number = models.PositiveSmallIntegerField(null=True, blank=True)
+    confidence = models.FloatField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["start_time"]
+        indexes = [
+            models.Index(fields=["song", "start_time"]),
+        ]
+
+    def str(self):
+        return f"{self.song.title} - {self.note_name} ({self.start_time}s)"

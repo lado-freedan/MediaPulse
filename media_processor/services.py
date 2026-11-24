@@ -7,8 +7,48 @@ import yt_dlp
 
 PITCH_CLASSES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
-MAJOR_PROFILE = np.array([6.35, 2.23, 3.84, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
+STANDARD_GUITAR_TUNING = {
+    1: 64,  # E4
+    2: 59,  # B3
+    3: 55,  # G3
+    4: 50,  # D3
+    5: 45,  # A2
+    6: 40,  # E2
+}
+
+MAJOR_PROFILE = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
 MINOR_PROFILE = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+
+
+def transpose_chord_or_key(symbol, semitones):
+    if not symbol or symbol == "N" or semitones == 0:
+        return symbol
+
+    is_minor = symbol.endswith("m")
+    root = symbol[:-1] if is_minor else symbol
+
+    if root not in PITCH_CLASSES:
+        return symbol
+
+    new_idx = (PITCH_CLASSES.index(root) + semitones) % 12
+    new_root = PITCH_CLASSES[new_idx]
+    return f"{new_root}m" if is_minor else new_root
+
+
+def map_midi_to_guitar_tab(midi_note):
+    best_string = None
+    best_fret = None
+    min_fret = 99
+
+    for string_num, open_midi in STANDARD_GUITAR_TUNING.items():
+        fret = midi_note - open_midi
+        if 0 <= fret <= 22 and fret < min_fret:
+            min_fret = fret
+            best_string = string_num
+            best_fret = fret
+
+    return best_string, best_fret
+
 
 def _build_chord_templates():
     templates = {}
@@ -27,7 +67,9 @@ def _build_chord_templates():
 
     return templates
 
+
 CHORD_TEMPLATES = _build_chord_templates()
+
 
 def download_audio_from_url(url, output_dir):
     output_template = os.path.join(output_dir, "downloaded_audio.%(ext)s")
@@ -40,7 +82,7 @@ def download_audio_from_url(url, output_dir):
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
-                "preferredcodec": "wav",
+                "preferredcodec": "mp3",
                 "preferredquality": "192",
             }
         ],
@@ -48,10 +90,11 @@ def download_audio_from_url(url, output_dir):
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         ydl.download([url])
 
-    wav_path = os.path.join(output_dir, "downloaded_audio.wav")
-    if not os.path.exists(wav_path):
+    mp3_path = os.path.join(output_dir, "downloaded_audio.mp3")
+    if not os.path.exists(mp3_path):
         raise FileNotFoundError("Failed to extract audio file from the provided URL.")
-    return wav_path
+    return mp3_path
+
 
 def detect_musical_key(chroma_mean):
     best_score = -1.0
@@ -71,6 +114,7 @@ def detect_musical_key(chroma_mean):
             best_key = f"{root}m"
 
     return best_key
+
 
 def extract_chords_timeline(y, sr, beat_frames, duration):
     chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
@@ -129,14 +173,69 @@ def extract_chords_timeline(y, sr, beat_frames, duration):
 
     return merged_chords
 
+
+def extract_melody_notes(y, sr):
+    y_harmonic = librosa.effects.harmonic(y)
+
+    f0, voiced_flag, voiced_probs = librosa.pyin(
+        y_harmonic,
+        fmin=librosa.note_to_hz("E2"),
+        fmax=librosa.note_to_hz("E6"),
+        sr=sr,
+        hop_length=1024,
+    )
+    times = librosa.times_like(f0, sr=sr, hop_length=1024)
+
+    raw_notes = []
+    for i in range(len(f0) - 1):
+        if not voiced_flag[i] or np.isnan(f0[i]) or voiced_probs[i] < 0.65:
+            continue
+
+        midi_val = int(round(librosa.hz_to_midi(f0[i])))
+        note_str = librosa.midi_to_note(midi_val, unicode=False)
+        string_num, fret_num = map_midi_to_guitar_tab(midi_val)
+
+        raw_notes.append(
+            {
+                "start_time": round(float(times[i]), 2),
+                "end_time": round(float(times[i + 1]), 2),
+                "midi_note": midi_val,
+                "note_name": note_str,
+                "string_number": string_num,
+                "fret_number": fret_num,
+                "confidence": round(float(voiced_probs[i]), 2),
+            }
+        )
+
+    merged_notes = []
+    for note in raw_notes:
+        if (
+            merged_notes
+            and merged_notes[-1]["midi_note"] == note["midi_note"]
+            and note["start_time"] - merged_notes[-1]["end_time"] <= 0.08
+        ):
+            prev = merged_notes[-1]
+            prev["end_time"] = note["end_time"]
+            prev["confidence"] = round((prev["confidence"] + note["confidence"]) / 2, 2)
+        else:
+            merged_notes.append(note)
+
+    clean_notes = [n for n in merged_notes if (n["end_time"] - n["start_time"]) >= 0.12]
+    return clean_notes
+
+
 def analyze_audio_source(file_path=None, source_url=None):
     with tempfile.TemporaryDirectory() as temp_dir:
         target_path = file_path
+        downloaded_bytes = None
+
         if not target_path and source_url:
             target_path = download_audio_from_url(source_url, temp_dir)
+            with open(target_path, "rb") as f:
+                downloaded_bytes = f.read()
 
         if not target_path or not os.path.exists(target_path):
-            raise ValueError("No valid audio file or souce URL provided for analysis.")
+            raise ValueError("No valid audio file or source URL provided for analysis.")
 
         y, sr = librosa.load(target_path, sr=22050, mono=True)
         duration = round(float(librosa.get_duration(y=y, sr=sr)), 2)
@@ -150,10 +249,13 @@ def analyze_audio_source(file_path=None, source_url=None):
         musical_key = detect_musical_key(chroma_mean)
 
         chords = extract_chords_timeline(y, sr, beat_frames, duration)
+        melody_notes = extract_melody_notes(y, sr)
 
         return {
             "duration": duration,
             "bpm": bpm,
             "musical_key": musical_key,
             "chords": chords,
+            "melody_notes": melody_notes,
+            "downloaded_audio_bytes": downloaded_bytes,
         }
