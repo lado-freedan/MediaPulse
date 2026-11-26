@@ -75,7 +75,7 @@ class SongListSerializer(serializers.ModelSerializer):
 
 class SongDetailSerializer(serializers.ModelSerializer):
     chords = ChordTimelineSerializer(many=True, read_only=True)
-    melody_notes = MelodyNoteSerializer(many=True, read_only=True)
+    melody_notes = serializers.SerializerMethodField()
     musical_key = serializers.SerializerMethodField()
 
     class Meta:
@@ -105,8 +105,6 @@ class SongDetailSerializer(serializers.ModelSerializer):
             "musical_key",
             "status",
             "error_message",
-            "status",
-            "error_message",
             "created_at",
             "updated_at",
         )
@@ -124,3 +122,12 @@ class SongDetailSerializer(serializers.ModelSerializer):
     def get_musical_key(self, obj):
         transpose = self.context.get("transpose", 0)
         return transpose_chord_or_key(obj.musical_key, transpose)
+
+    def get_melody_notes(self, obj):
+        request = self.context.get("request")
+        if request and request.user.is_authenticated and getattr(request.user, "is_pro", False):
+            serializers = MelodyNoteSerializer(
+                obj.melody_notes.all(), many=True, context=self.context
+            )
+            return serializers.data
+        return []

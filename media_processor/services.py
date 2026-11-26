@@ -175,7 +175,7 @@ def extract_chords_timeline(y, sr, beat_frames, duration):
 
 
 def extract_melody_notes(y, sr):
-    y_harmonic = librosa.effects.harmonic(y)
+    y_harmonic = librosa.effects.harmonic(y, margin=3.0)
 
     f0, voiced_flag, voiced_probs = librosa.pyin(
         y_harmonic,
@@ -188,7 +188,7 @@ def extract_melody_notes(y, sr):
 
     raw_notes = []
     for i in range(len(f0) - 1):
-        if not voiced_flag[i] or np.isnan(f0[i]) or voiced_probs[i] < 0.65:
+        if np.isnan(f0[i]) or voiced_probs[i] < 0.35:
             continue
 
         midi_val = int(round(librosa.hz_to_midi(f0[i])))
@@ -212,7 +212,7 @@ def extract_melody_notes(y, sr):
         if (
             merged_notes
             and merged_notes[-1]["midi_note"] == note["midi_note"]
-            and note["start_time"] - merged_notes[-1]["end_time"] <= 0.08
+            and note["start_time"] - merged_notes[-1]["end_time"] <= 0.10
         ):
             prev = merged_notes[-1]
             prev["end_time"] = note["end_time"]
@@ -220,7 +220,7 @@ def extract_melody_notes(y, sr):
         else:
             merged_notes.append(note)
 
-    clean_notes = [n for n in merged_notes if (n["end_time"] - n["start_time"]) >= 0.12]
+    clean_notes = [n for n in merged_notes if (n["end_time"] - n["start_time"]) >= 0.08]
     return clean_notes
 
 
