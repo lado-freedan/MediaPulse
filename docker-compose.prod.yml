@@ -1,0 +1,47 @@
+services:
+  db:
+    image: postgres:15-alpine
+    restart: always
+    volumes:
+      - postgres_prod_data:/var/lib/postgresql/data
+    env_file:
+      - .env.prod
+
+  redis:
+    image: redis:7-alpine
+    restart: always
+
+  web:
+    build: .
+    restart: always
+    command: >
+      sh -c "python manage.py migrate &&
+             python manage.py collectstatic --noinput &&
+             gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120"
+    volumes:
+      - media_prod_volume:/app/media
+      - static_prod_volume:/app/staticfiles
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env.prod
+    depends_on:
+      - db
+      - redis
+
+  celery:
+    build: .
+    restart: always
+    command: celery -A config worker -l info --concurrency=2
+    volumes:
+      - media_prod_volume:/app/media
+    env_file:
+      - .env.prod
+    depends_on:
+      - db
+      - redis
+
+volumes:
+  postgres_prod_data:
+  media_prod_volume:
+  static_prod_volume:
