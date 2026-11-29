@@ -155,6 +155,7 @@ SIMPLE_JWT = {
 }
 
 CORS_ALLOWED_ORIGINS = env.list("CORS_ALLOWED_ORIGINS", default=[])
+CORS_ALLOW_ALL_ORIGINS = DEBUG
 
 # Internationalization
 # https://docs.djangoproject.com/en/5.2/topics/i18n/
