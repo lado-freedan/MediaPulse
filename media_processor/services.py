@@ -1,9 +1,12 @@
 import os
+import re
 import tempfile
 import numpy as np
 import librosa
 import yt_dlp
 
+
+HOP = 512  # hop_length مشترک برای chroma و beat_track و تبدیل فریم به زمان
 
 PITCH_CLASSES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
@@ -19,20 +22,24 @@ STANDARD_GUITAR_TUNING = {
 MAJOR_PROFILE = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
 MINOR_PROFILE = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
 
+_CHORD_RE = re.compile(r"^([A-G]#?)(.*)$")
+
 
 def transpose_chord_or_key(symbol, semitones):
+    """ریشه را جدا می‌کند و پسوند (m, 5, ...) را سالم نگه می‌دارد."""
     if not symbol or symbol == "N" or semitones == 0:
         return symbol
 
-    is_minor = symbol.endswith("m")
-    root = symbol[:-1] if is_minor else symbol
+    match = _CHORD_RE.match(symbol)
+    if not match:
+        return symbol
 
+    root, suffix = match.groups()
     if root not in PITCH_CLASSES:
         return symbol
 
-    new_idx = (PITCH_CLASSES.index(root) + semitones) % 12
-    new_root = PITCH_CLASSES[new_idx]
-    return f"{new_root}m" if is_minor else new_root
+    new_root = PITCH_CLASSES[(PITCH_CLASSES.index(root) + semitones) % 12]
+    return f"{new_root}{suffix}"
 
 
 def map_midi_to_guitar_tab(midi_note):
@@ -65,10 +72,17 @@ def _build_chord_templates():
         minor_vec[(i + 7) % 12] = 0.8
         templates[f"{root}m"] = minor_vec / np.linalg.norm(minor_vec)
 
+        # power chord: ریشه + پنجم، بدون سوم (برای گیتار دیستورشن)
+        power_vec = np.zeros(12)
+        power_vec[i] = 1.0
+        power_vec[(i + 7) % 12] = 0.8
+        templates[f"{root}5"] = power_vec / np.linalg.norm(power_vec)
+
     return templates
 
 
 CHORD_TEMPLATES = _build_chord_templates()
+POWER_CHORD_PENALTY = 0.95
 
 
 def download_audio_from_url(url, output_dir):
@@ -116,62 +130,74 @@ def detect_musical_key(chroma_mean):
     return best_key
 
 
-def extract_chords_timeline(y, sr, beat_frames, duration):
-    chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
+def extract_chords_timeline(chroma, beat_frames, sr, duration):
+    """
+    chroma: خروجی chroma_cqt با hop_length=HOP (قبلاً با tuning جبران‌شده)
+    هر ستون بعد از sync(pad=False) دقیقاً بازهٔ [beat[i], beat[i+1]) است.
+    """
+    n_frames = chroma.shape[1]
+    beat_frames = np.asarray(beat_frames)
+    beat_frames = beat_frames[beat_frames < n_frames]
 
     if len(beat_frames) < 2:
-        beat_frames = np.arange(0, chroma.shape[1], max(1, int(sr / 512)))
+        beat_frames = np.arange(0, n_frames, max(1, int(sr / HOP)))
+        if len(beat_frames) < 2:
+            return []
 
-    beat_chroma = librosa.util.sync(chroma, beat_frames, aggregate=np.median)
-    beat_times = librosa.frames_to_time(beat_frames, sr=sr)
+    beat_chroma = librosa.util.sync(chroma, beat_frames, aggregate=np.median, pad=False)
+    beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=HOP)
+    n_beats = beat_chroma.shape[1]
 
-    raw_segments = []
-    num_segments = min(beat_chroma.shape[1], len(beat_times) - 1)
+    names = list(CHORD_TEMPLATES)
+    templates = np.stack([CHORD_TEMPLATES[n] for n in names])  # (chords, 12)
 
-    for idx in range(num_segments):
-        vec = beat_chroma[:, idx]
-        norm = np.linalg.norm(vec)
-        if norm == 0:
-            chord_name = "N"
-            confidence = 0.0
+    norms = np.linalg.norm(beat_chroma, axis=0, keepdims=True)
+    X = beat_chroma / (norms + 1e-9)
+    sim = templates @ X  # (chords, beats) شباهت کسینوسی
+
+    for i, n in enumerate(names):
+        if n.endswith("5"):
+            sim[i] *= POWER_CHORD_PENALTY
+
+    # شباهت -> احتمال، سپس Viterbi با تمایل به ماندن روی همان آکورد
+    prob = np.exp(sim * 8.0)
+    prob /= prob.sum(axis=0, keepdims=True)
+    transition = librosa.sequence.transition_loop(len(names), 0.85)
+    path = librosa.sequence.viterbi_discriminative(prob, transition)
+
+    segments = []
+    for i in range(n_beats):
+        chord = names[int(path[i])]
+        start = float(beat_times[i])
+        end = float(beat_times[i + 1])
+        conf = float(max(0.0, min(1.0, sim[int(path[i]), i])))
+
+        if segments and segments[-1]["chord_name"] == chord:
+            segments[-1]["end_time"] = end
+            segments[-1]["_confs"].append(conf)
         else:
-            vec_norm = vec / norm
-            best_chord = "N"
-            best_sim = -1.0
-            for name, template in CHORD_TEMPLATES.items():
-                sim = float(np.dot(vec_norm, template))
-                if sim > best_sim:
-                    best_sim = sim
-                    best_chord = name
-            chord_name = best_chord
-            confidence = round(max(0.0, min(1.0, best_sim)), 2)
-
-        start_t = round(float(beat_times[idx]), 2)
-        end_t = round(float(beat_times[idx + 1]), 2)
-
-        if end_t > start_t:
-            raw_segments.append(
+            segments.append(
                 {
-                    "start_time": start_t,
-                    "end_time": end_t,
-                    "chord_name": chord_name,
-                    "confidence": confidence,
+                    "start_time": start,
+                    "end_time": end,
+                    "chord_name": chord,
+                    "_confs": [conf],
                 }
             )
 
-    merged_chords = []
-    for seg in raw_segments:
-        if merged_chords and merged_chords[-1]["chord_name"] == seg["chord_name"]:
-            prev = merged_chords[-1]
-            prev["end_time"] = seg["end_time"]
-            prev["confidence"] = round((prev["confidence"] + seg["confidence"]) / 2, 2)
-        else:
-            merged_chords.append(seg)
+    result = []
+    for seg in segments:
+        confs = seg.pop("_confs")
+        seg["start_time"] = round(seg["start_time"], 2)
+        seg["end_time"] = round(seg["end_time"], 2)
+        seg["confidence"] = round(float(np.mean(confs)), 2)
+        result.append(seg)
 
-    if merged_chords and duration > merged_chords[-1]["end_time"]:
-        merged_chords[-1]["end_time"] = round(float(duration), 2)
+    if result:
+        result[0]["start_time"] = 0.0
+        result[-1]["end_time"] = round(float(duration), 2)
 
-    return merged_chords
+    return result
 
 
 def extract_melody_notes(y, sr):
@@ -224,6 +250,17 @@ def extract_melody_notes(y, sr):
     return clean_notes
 
 
+def _normalize_bpm(bpm, low=80.0, high=160.0):
+    """فقط برای نمایش: نصف/دو برابر شدن رایج beat_track را به بازهٔ معمول می‌آورد."""
+    if bpm <= 0:
+        return bpm
+    while bpm < low:
+        bpm *= 2
+    while bpm > high:
+        bpm /= 2
+    return bpm
+
+
 def analyze_audio_source(file_path=None, source_url=None):
     with tempfile.TemporaryDirectory() as temp_dir:
         target_path = file_path
@@ -240,15 +277,21 @@ def analyze_audio_source(file_path=None, source_url=None):
         y, sr = librosa.load(target_path, sr=22050, mono=True)
         duration = round(float(librosa.get_duration(y=y, sr=sr)), 2)
 
-        tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
-        bpm_val = float(tempo[0]) if isinstance(tempo, (np.ndarray, list)) else float(tempo)
-        bpm = round(bpm_val, 1)
+        tempo, beat_frames = librosa.beat.beat_track(
+            y=y, sr=sr, hop_length=HOP, start_bpm=120
+        )
+        bpm_val = float(np.atleast_1d(tempo)[0])
+        bpm = round(_normalize_bpm(bpm_val), 1)
 
-        chroma_full = librosa.feature.chroma_cqt(y=y, sr=sr)
-        chroma_mean = np.mean(chroma_full, axis=1)
+        # تخمین تیونینگ (کسری از نیم‌پرده) و chroma یک‌بار محاسبه‌شده برای کلید و آکورد
+        tuning = float(librosa.estimate_tuning(y=y, sr=sr))
+        y_harm = librosa.effects.harmonic(y, margin=4.0)
+        chroma = librosa.feature.chroma_cqt(y=y_harm, sr=sr, hop_length=HOP, tuning=tuning)
+
+        chroma_mean = np.mean(chroma, axis=1)
         musical_key = detect_musical_key(chroma_mean)
 
-        chords = extract_chords_timeline(y, sr, beat_frames, duration)
+        chords = extract_chords_timeline(chroma, beat_frames, sr, duration)
         melody_notes = extract_melody_notes(y, sr)
 
         return {
