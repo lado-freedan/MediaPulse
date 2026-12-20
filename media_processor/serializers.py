@@ -1,5 +1,6 @@
 import librosa
 from rest_framework import serializers
+from urllib.parse import urlparse
 from .models import Song, ChordTimeLine, MelodyNote
 from .services import transpose_chord_or_key, map_midi_to_guitar_tab
 
@@ -108,6 +109,19 @@ class SongDetailSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         )
+
+    ALLOWED_YOUTUBE_HOSTS = {
+        "youtube.com", "www.youtube.com", "m.youtube.com",
+        "music.youtube.com", "youtu.be",
+    }
+
+    def validate_source_url(self, value):
+        if value:
+            parsed = urlparse(value)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme not in ("http", "https") or host not in self.ALLOWED_YOUTUBE_HOSTS:
+                raise serializers.ValidationError("Only YouTube links are supported.")
+            return value
 
     def validate(self, attrs):
         if self.instance is None:
